@@ -327,8 +327,8 @@ install_server() {
 
     # Install dependencies
     print_info "Checking dependencies..."
-    install_docker
-    install_git
+    #install_docker
+    #install_git
 
     # ── Skip clone+compile if images already built ───────────────────
     # AzerothCore's compose setup builds and manages its own images.
@@ -347,6 +347,7 @@ install_server() {
     fi
 
     # Images not found — handle existing folder before cloning
+    local skip_clone=false
     if [ -d "$SERVER_DIR" ]; then
         print_warning "Existing folder found at $SERVER_DIR (no compiled images present)"
         if ask_yes_no "Remove it and start fresh?"; then
@@ -354,37 +355,39 @@ install_server() {
             sudo rm -rf "$SERVER_DIR"
             print_success "Old install removed"
         else
-            print_info "Keeping existing install — exiting."
-            exit 0
+            print_info "Keeping existing folder — skipping clone, updating override and rebuilding."
+            skip_clone=true
         fi
     fi
 
-    print_info "Cloning Playerbots source..."
-    print_info "Using official mod-playerbots fork"
-    print_warning "This will take 2-4 hours to compile!"
-    print_info "Keep your Steam Deck plugged in!"
+    if [ "$skip_clone" = false ]; then
+        print_info "Cloning Playerbots source..."
+        print_info "Using official mod-playerbots fork"
+        print_warning "This will take 2-4 hours to compile!"
+        print_info "Keep your Steam Deck plugged in!"
 
-    git clone \
-        https://github.com/mod-playerbots/azerothcore-wotlk.git \
-        --branch=Playerbot \
-        "$SERVER_DIR"
+        git clone \
+            https://github.com/mod-playerbots/azerothcore-wotlk.git \
+            --branch=Playerbot \
+            "$SERVER_DIR"
 
-    if [ ! -d "$SERVER_DIR" ]; then
-        print_error "Clone failed. Check your internet connection."
-        exit 1
-    fi
+        if [ ! -d "$SERVER_DIR" ]; then
+            print_error "Clone failed. Check your internet connection."
+            exit 1
+        fi
 
-    mkdir -p "$SERVER_DIR/modules"
+        mkdir -p "$SERVER_DIR/modules"
 
-    print_info "Cloning mod-playerbots module..."
-    if git clone --depth 1 \
-        https://github.com/mod-playerbots/mod-playerbots.git \
-        --branch=master \
-        "$SERVER_DIR/modules/mod-playerbots"; then
-        print_success "mod-playerbots module cloned!"
-    else
-        print_warning "mod-playerbots clone failed — check your connection."
-        print_info "You can add it manually later: git clone ... $SERVER_DIR/modules/mod-playerbots"
+        print_info "Cloning mod-playerbots module..."
+        if git clone --depth 1 \
+            https://github.com/mod-playerbots/mod-playerbots.git \
+            --branch=master \
+            "$SERVER_DIR/modules/mod-playerbots"; then
+            print_success "mod-playerbots module cloned!"
+        else
+            print_warning "mod-playerbots clone failed — check your connection."
+            print_info "You can add it manually later: git clone ... $SERVER_DIR/modules/mod-playerbots"
+        fi
     fi
 
     cat > "$SERVER_DIR/docker-compose.override.yml" << 'OVERRIDE'
@@ -393,8 +396,12 @@ services:
     build:
       context: .
       target: worldserver
+    userns_mode: "keep-id"
+    stop_grace_period: 10m
     volumes:
-      - ./modules:/azerothcore/modules
+      - ./modules:/azerothcore/modules:z
+      - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
+      - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
     environment:
       AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"
       AC_AI_PLAYERBOT_RANDOM_BOT_AUTOLOGIN: "1"
@@ -404,15 +411,51 @@ services:
     build:
       context: .
       target: authserver
+    userns_mode: "keep-id"
+    depends_on:
+      ac-worldserver:
+        condition: service_started
+    volumes:
+      - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
+      - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
   ac-db-import:
     build:
       context: .
       target: db-import
+    userns_mode: "keep-id"
+    volumes:
+      - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
+      - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
   ac-client-data-init:
     build:
       context: .
       target: client-data
+    userns_mode: "keep-id"
+  ac-database:
+    stop_grace_period: 2m
 OVERRIDE
+
+    # client-data uses FROM skeleton (not FROM runtime) so ARGs and the acore user
+    # are not available. Patch the Dockerfile to:
+    #   1. Re-declare ARGs so $DOCKER_USER/$USER_ID/$GROUP_ID are in scope.
+    #   2. Create the acore user/group (fixes USER $DOCKER_USER at end of stage).
+    #   3. Pre-create and chown the data directory so volume seeding gives the
+    #      right ownership (avoids permission errors in Podman rootless).
+    local dockerfile="$SERVER_DIR/apps/docker/Dockerfile"
+    if ! awk '/^FROM skeleton AS client-data$/,/^FROM /' "$dockerfile" | grep -q "^ARG DOCKER_USER"; then
+        sed -i '/^FROM skeleton AS client-data$/a ARG USER_ID=1000\nARG GROUP_ID=1000\nARG DOCKER_USER=acore' "$dockerfile"
+        print_info "Patched Dockerfile: re-declared build ARGs in client-data stage"
+    fi
+    # Insert user creation just before the COPY in client-data so that:
+    #   - COPY --chown=$DOCKER_USER resolves acore at build time
+    #   - USER $DOCKER_USER at end of stage resolves correctly
+    #   - volume seeding initialises _data/ owned by acore (UID 1000)
+    # The anchor "COPY --chown=.*apps apps$" (no \ continuation, no --from) is
+    # unique to the client-data stage.
+    if ! awk '/^FROM skeleton AS client-data$/,/^FROM /' "$dockerfile" | grep -q 'addgroup'; then
+        sed -i '/^COPY --chown=.*apps apps$/i RUN userdel --remove ubuntu \&\& groupadd --gid $GROUP_ID $DOCKER_USER \&\& useradd --uid $USER_ID --gid $GROUP_ID -m $DOCKER_USER \&\& mkdir -p \/azerothcore\/env\/dist\/data \&\& chown -R $USER_ID:$GROUP_ID \/azerothcore\/env\/dist\/data\n' "$dockerfile"
+        print_info "Patched Dockerfile: created acore user and pre-chowned data directory in client-data stage"
+    fi
 
     print_info "Compiling Playerbots server (2-4 hours)..."
     print_info "Progress saved to: ~/playerbots-build.log"
