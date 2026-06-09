@@ -403,6 +403,7 @@ services:
       - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
       - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
     environment:
+      TZ: Europe/Paris
       AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"
       AC_AI_PLAYERBOT_RANDOM_BOT_AUTOLOGIN: "1"
       AC_AI_PLAYERBOT_MIN_RANDOM_BOTS: "1600"
@@ -418,6 +419,8 @@ services:
     volumes:
       - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
       - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
+    environment:
+      TZ: Europe/Paris
   ac-db-import:
     build:
       context: .
@@ -426,13 +429,19 @@ services:
     volumes:
       - ${DOCKER_VOL_ETC:-./env/dist/etc}:/azerothcore/env/dist/etc:z
       - ${DOCKER_VOL_LOGS:-./env/dist/logs}:/azerothcore/env/dist/logs:z
+    environment:
+      TZ: Europe/Paris
   ac-client-data-init:
     build:
       context: .
       target: client-data
     userns_mode: "keep-id"
+    environment:
+      TZ: Europe/Paris
   ac-database:
     stop_grace_period: 2m
+    environment:
+      TZ: Europe/Paris
 OVERRIDE
 
     # client-data uses FROM skeleton (not FROM runtime) so ARGs and the acore user
