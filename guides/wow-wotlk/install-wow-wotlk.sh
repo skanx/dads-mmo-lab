@@ -390,6 +390,13 @@ install_server() {
         fi
     fi
 
+    local total_ram_gb
+    total_ram_gb=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
+    local buffer_pool_gb=$(( total_ram_gb / 2 ))
+    [ "$buffer_pool_gb" -lt 1 ] && buffer_pool_gb=1
+    local buffer_pool_instances=$(( buffer_pool_gb < 16 ? buffer_pool_gb : 16 ))
+    [ "$buffer_pool_instances" -lt 1 ] && buffer_pool_instances=1
+
     cat > "$SERVER_DIR/docker-compose.override.yml" << 'OVERRIDE'
 services:
   ac-worldserver:
@@ -440,9 +447,25 @@ services:
       TZ: Europe/Paris
   ac-database:
     stop_grace_period: 2m
+    volumes:
+      - ./mysql-tuning.cnf:/etc/mysql/conf.d/tuning.cnf:ro,z
     environment:
       TZ: Europe/Paris
 OVERRIDE
+
+    cat > "$SERVER_DIR/mysql-tuning.cnf" << MYSQLCNF
+[mysqld]
+innodb_buffer_pool_size = ${buffer_pool_gb}G
+innodb_buffer_pool_instances = ${buffer_pool_instances}
+innodb_io_capacity = 500
+innodb_io_capacity_max = 2500
+innodb_use_fdatasync = ON
+innodb_log_buffer_size = 32M
+binlog_expire_logs_seconds = 432000
+transaction_isolation = READ-COMMITTED
+skip-log-bin
+MYSQLCNF
+    print_info "MySQL tuning: innodb_buffer_pool_size=${buffer_pool_gb}G (50% of ${total_ram_gb}GB RAM), instances=${buffer_pool_instances}"
 
     # client-data uses FROM skeleton (not FROM runtime) so ARGs and the acore user
     # are not available. Patch the Dockerfile to:
